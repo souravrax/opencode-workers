@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -17,6 +17,46 @@ const MAX_WAIT_SECONDS = 60;
 
 /** @type {Map<string, object>} */
 const jobs = new Map();
+
+/** @type {Map<string, { auto: boolean, archived: boolean, worktree: boolean }>} */
+const runCapabilitiesCache = new Map();
+
+/**
+ * Probes `<bin> run --help` once per binary path to detect supported CLI flags
+ * across OpenCode CLI versions (e.g. v1.x vs v2.x).
+ * @param {string} bin
+ * @returns {{ auto: boolean, archived: boolean, worktree: boolean }}
+ */
+function detectRunCapabilities(bin) {
+  const cached = runCapabilitiesCache.get(bin);
+  if (cached) {
+    return cached;
+  }
+
+  let caps = { auto: true, archived: false, worktree: false };
+  try {
+    const res = spawnSync(bin, ["run", "--help"], {
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      timeout: 5000,
+      encoding: "utf8",
+    });
+    const helpText = `${res.stdout || ""}\n${res.stderr || ""}`;
+    if (helpText.trim().length > 0) {
+      caps = {
+        auto: /--auto\b/.test(helpText),
+        archived: /--archived\b/.test(helpText),
+        worktree: /--worktree\b/.test(helpText),
+      };
+    }
+  } catch {
+    // Keep conservative defaults if probing fails
+  }
+
+  runCapabilitiesCache.set(bin, caps);
+  return caps;
+}
 
 /**
  * Checks whether a path exists and points to a regular file.
@@ -165,15 +205,15 @@ function resolveOpencodeBin() {
     const localAppData = process.env.LOCALAPPDATA;
 
     if (appData) {
-      addDir(path.join(appData, "npm"));
-      addDir(path.join(appData, "npm", "node_modules", "@opencode", "cli", "bin"));
-
       const fnmVersionsDir = path.join(appData, "fnm", "node-versions");
       for (const version of listSubdirsSortedDesc(fnmVersionsDir)) {
         const installation = path.join(fnmVersionsDir, version, "installation");
         addDir(installation);
         addDir(path.join(installation, "node_modules", "@opencode", "cli", "bin"));
       }
+
+      addDir(path.join(appData, "npm"));
+      addDir(path.join(appData, "npm", "node_modules", "@opencode", "cli", "bin"));
     }
 
     if (localAppData) {
@@ -268,15 +308,23 @@ function validateCwd(cwd) {
 /**
  * Validates and builds CLI arguments for `opencode run`.
  * @param {Record<string, unknown>} opts
+ * @param {{ auto: boolean, archived: boolean, worktree: boolean }} caps
  * @returns {string[]}
  */
-function buildRunArgs(opts) {
+function buildRunArgs(opts, caps) {
   validateCwd(opts.cwd);
   if (typeof opts.prompt !== "string" || opts.prompt.length === 0) {
     throw new Error("prompt is required and must be a non-empty string.");
   }
 
-  const args = ["run", "--auto", "--archived", "--format", "json"];
+  const args = ["run"];
+  if (caps.auto) {
+    args.push("--auto");
+  }
+  if (caps.archived) {
+    args.push("--archived");
+  }
+  args.push("--format", "json");
   if (opts.session_id) {
     args.push("--session", String(opts.session_id));
   }
@@ -290,6 +338,11 @@ function buildRunArgs(opts) {
     args.push("--agent", String(opts.agent));
   }
   if (opts.worktree) {
+    if (!caps.worktree) {
+      throw new Error(
+        "The installed OpenCode CLI does not support --worktree. Upgrade OpenCode CLI or omit the worktree parameter."
+      );
+    }
     args.push("--worktree", String(opts.worktree));
   }
   if (opts.title) {
@@ -302,7 +355,8 @@ function buildRunArgs(opts) {
       }
     }
   }
-  args.push(String(opts.prompt));
+  const promptText = String(opts.prompt);
+  args.push(promptText.startsWith("-") ? ` ${promptText}` : promptText);
   return args;
 }
 
@@ -567,7 +621,8 @@ function startOpencodeChild({ bin, args, cwd, timeoutMs, acc, onStderr, onTimeou
  */
 async function runOpencodeSync(opts) {
   const bin = resolveOpencodeBin();
-  const args = buildRunArgs(opts);
+  const caps = detectRunCapabilities(bin);
+  const args = buildRunArgs(opts, caps);
   const timeoutMs = resolveTimeoutMs(opts.timeout_seconds);
   const acc = createEventAccumulator();
   const startedAt = Date.now();
@@ -638,7 +693,8 @@ function pruneFinishedJobs() {
  */
 function spawnOpencodeJob(opts) {
   const bin = resolveOpencodeBin();
-  const args = buildRunArgs(opts);
+  const caps = detectRunCapabilities(bin);
+  const args = buildRunArgs(opts, caps);
   const timeoutMs = resolveTimeoutMs(opts.timeout_seconds);
   const jobId = `job_${randomUUID().slice(0, 12)}`;
   const acc = createEventAccumulator();
