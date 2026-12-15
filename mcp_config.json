@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "opencode-workers": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/index.mjs"
+      ]
+    }
+  }
+}

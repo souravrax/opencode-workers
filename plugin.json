@@ -1,0 +1,17 @@
+{
+  "name": "opencode-workers",
+  "displayName": "OpenCode Workers",
+  "version": "1.0.0",
+  "description": "Delegate coding tasks and parallel background workers to the locally installed OpenCode CLI via MCP tools and thin relay subagents.",
+  "author": {
+    "name": "Sourav Rakshit",
+    "url": "https://github.com/souravrax"
+  },
+  "homepage": "https://github.com/souravrax/opencode-workers",
+  "repository": "https://github.com/souravrax/opencode-workers",
+  "suggestedPrompts": [
+    "List available OpenCode models",
+    "Delegate this coding task to an OpenCode worker",
+    "Run parallel OpenCode workers in isolated worktrees"
+  ]
+}
