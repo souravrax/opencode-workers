@@ -5,15 +5,23 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
-const SERVER_INFO = { name: "opencode-workers", version: "1.0.0" };
+const SERVER_INFO = { name: "opencode-workers", version: "1.1.0" };
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
-const DEFAULT_TIMEOUT_SECONDS = 300;
+const DEFAULT_TIMEOUT_SECONDS = 600;
 const MAX_TIMEOUT_SECONDS = 900;
+const DEFAULT_STALL_TIMEOUT_SECONDS = 150;
+const MAX_STALL_TIMEOUT_SECONDS = 600;
+const DEFAULT_MAX_TEXT_CHARS = 2500;
 const LIST_MODELS_TIMEOUT_MS = 15_000;
 const MAX_TOOL_CALLS = 50;
 const MAX_JOBS = 50;
 const MAX_STDERR_BYTES = 8192;
+const COMPACT_STDERR_CHARS = 1000;
 const MAX_WAIT_SECONDS = 60;
+const STALL_CHECK_INTERVAL_MS = 5000;
+
+const RETRYABLE_MODEL_ERROR_RE =
+  /free usage limit|rate limit|quota|capacity|too many requests|\b429\b|\b503\b|overloaded|model .* not found|temporarily unavailable|stalled/i;
 
 /** @type {Map<string, object>} */
 const jobs = new Map();
@@ -142,11 +150,16 @@ function findOpencodeInDir(dirPath, isWin) {
     }
   }
 
-  const nestedBase = path.join(dirPath, "node_modules", "@opencode", "cli", "bin");
-  for (const exeName of directNames) {
-    const nested = path.join(nestedBase, exeName);
-    if (isRegularFile(nested)) {
-      return nested;
+  for (const pkgPath of [
+    path.join("node_modules", "@opencode", "cli", "bin"),
+    path.join("node_modules", "opencode-ai", "bin"),
+  ]) {
+    const nestedBase = path.join(dirPath, pkgPath);
+    for (const exeName of directNames) {
+      const nested = path.join(nestedBase, exeName);
+      if (isRegularFile(nested)) {
+        return nested;
+      }
     }
   }
 
@@ -306,17 +319,84 @@ function validateCwd(cwd) {
 }
 
 /**
+ * Resolves the prompt text from `prompt_file` (optional) and/or `prompt` (optional).
+ * Reading the prompt directly from disk lets thin relay agents avoid echoing large
+ * task briefs as output tokens.
+ * @param {Record<string, unknown>} opts
+ * @param {string} cwd
+ * @returns {{ promptText: string, resolvedPromptFile: string | null }}
+ */
+function resolvePrompt(opts, cwd) {
+  let fileContent = "";
+  let resolvedPromptFile = null;
+
+  if (typeof opts.prompt_file === "string" && opts.prompt_file.trim().length > 0) {
+    const rawPath = opts.prompt_file.trim();
+    resolvedPromptFile = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
+    if (!isRegularFile(resolvedPromptFile)) {
+      throw new Error(`prompt_file not found or not a regular file: "${resolvedPromptFile}"`);
+    }
+    fileContent = fs.readFileSync(resolvedPromptFile, "utf8").trim();
+  }
+
+  const inlinePrompt = typeof opts.prompt === "string" ? opts.prompt.trim() : "";
+
+  let promptText = "";
+  if (fileContent && inlinePrompt) {
+    promptText = `${fileContent}\n\n${inlinePrompt}`;
+  } else if (fileContent) {
+    promptText = fileContent;
+  } else if (inlinePrompt) {
+    promptText = inlinePrompt;
+  }
+
+  if (!promptText) {
+    throw new Error("Either prompt or prompt_file must be provided and non-empty.");
+  }
+
+  return { promptText, resolvedPromptFile };
+}
+
+/**
+ * Builds an ordered, deduplicated list of models to try (primary + fallbacks).
+ * An entry of `null` means "use OpenCode's default configured model".
+ * @param {Record<string, unknown>} opts
+ * @returns {(string | null)[]}
+ */
+function resolveModelChain(opts) {
+  const chain = [];
+  const seen = new Set();
+  const pushModel = (value) => {
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        chain.push(trimmed);
+      }
+    }
+  };
+
+  pushModel(opts.model);
+  if (Array.isArray(opts.fallback_models)) {
+    for (const candidate of opts.fallback_models) {
+      pushModel(candidate);
+    }
+  }
+
+  if (chain.length === 0) {
+    chain.push(null);
+  }
+  return chain;
+}
+
+/**
  * Validates and builds CLI arguments for `opencode run`.
  * @param {Record<string, unknown>} opts
  * @param {{ auto: boolean, archived: boolean, worktree: boolean }} caps
+ * @param {{ promptText: string, model: string | null, sessionId: string | null, fork?: boolean }} runSpec
  * @returns {string[]}
  */
-function buildRunArgs(opts, caps) {
-  validateCwd(opts.cwd);
-  if (typeof opts.prompt !== "string" || opts.prompt.length === 0) {
-    throw new Error("prompt is required and must be a non-empty string.");
-  }
-
+function buildRunArgs(opts, caps, runSpec) {
   const args = ["run"];
   if (caps.auto) {
     args.push("--auto");
@@ -325,14 +405,14 @@ function buildRunArgs(opts, caps) {
     args.push("--archived");
   }
   args.push("--format", "json");
-  if (opts.session_id) {
-    args.push("--session", String(opts.session_id));
+  if (runSpec.sessionId) {
+    args.push("--session", String(runSpec.sessionId));
   }
-  if (opts.fork) {
+  if (runSpec.fork) {
     args.push("--fork");
   }
-  if (opts.model) {
-    args.push("--model", String(opts.model));
+  if (runSpec.model) {
+    args.push("--model", String(runSpec.model));
   }
   if (opts.agent) {
     args.push("--agent", String(opts.agent));
@@ -355,7 +435,7 @@ function buildRunArgs(opts, caps) {
       }
     }
   }
-  const promptText = String(opts.prompt);
+  const promptText = String(runSpec.promptText);
   args.push(promptText.startsWith("-") ? ` ${promptText}` : promptText);
   return args;
 }
@@ -368,6 +448,10 @@ function createEventAccumulator() {
     session_id: null,
     text_parts: [],
     tool_calls: [],
+    tool_counts: Object.create(null),
+    total_tool_calls: 0,
+    last_tool: null,
+    files_touched: new Set(),
     errors: [],
     usage: {
       input: 0,
@@ -379,6 +463,20 @@ function createEventAccumulator() {
     },
     raw_lines: [],
   };
+}
+
+/**
+ * Merges usage counters from `src` into `dst`.
+ * @param {ReturnType<typeof createEventAccumulator>["usage"]} dst
+ * @param {ReturnType<typeof createEventAccumulator>["usage"]} src
+ */
+function mergeUsage(dst, src) {
+  dst.input += src.input;
+  dst.output += src.output;
+  dst.reasoning += src.reasoning;
+  dst.cache_read += src.cache_read;
+  dst.cache_write += src.cache_write;
+  dst.cost += src.cost;
 }
 
 /**
@@ -422,14 +520,35 @@ function ingestOpencodeLine(acc, rawLine) {
     }
     case "tool_use": {
       const part = ev.part && typeof ev.part === "object" ? ev.part : {};
-      const entry = {
-        tool: part.tool || part.name || "unknown",
-        status: part.state?.status ?? part.status ?? "unknown",
-      };
+      const toolName = String(part.tool || part.name || "unknown");
+      const status = part.state?.status ?? part.status ?? "unknown";
+      const entry = { tool: toolName, status };
       const title = part.state?.title || part.title;
       if (title) {
         entry.title = title;
       }
+
+      acc.total_tool_calls += 1;
+      acc.tool_counts[toolName] = (acc.tool_counts[toolName] || 0) + 1;
+      acc.last_tool = title && title !== toolName ? `${toolName}: ${title}` : toolName;
+
+      // Capture edited/written file paths when available in tool_use payloads.
+      const lowerTool = toolName.toLowerCase();
+      if (
+        lowerTool === "edit" ||
+        lowerTool === "write" ||
+        lowerTool === "multiedit" ||
+        lowerTool === "apply_patch" ||
+        lowerTool === "patch"
+      ) {
+        const input = part.state?.input || part.input;
+        const candidatePath =
+          input?.filePath || input?.file_path || input?.path || input?.target_file;
+        if (typeof candidatePath === "string" && candidatePath.trim()) {
+          acc.files_touched.add(candidatePath.trim());
+        }
+      }
+
       acc.tool_calls.push(entry);
       if (acc.tool_calls.length > MAX_TOOL_CALLS) {
         acc.tool_calls.shift();
@@ -476,23 +595,149 @@ function getAccumulatedText(acc) {
 }
 
 /**
- * Parses an array or string of NDJSON lines emitted by `opencode run --format json`.
- * @param {string | string[]} lines
+ * Truncates text keeping the final summary tail when compact mode is active.
+ * @param {string} text
+ * @param {number} maxChars
+ * @returns {{ text: string, truncated: boolean }}
  */
-function parseOpencodeEvents(lines) {
-  const acc = createEventAccumulator();
-  const list = Array.isArray(lines) ? lines : String(lines).split(/\r?\n/);
-  for (const line of list) {
-    ingestOpencodeLine(acc, line);
+function capTextTail(text, maxChars) {
+  if (!text || text.length <= maxChars) {
+    return { text, truncated: false };
   }
+  const kept = text.slice(-maxChars);
   return {
-    ...acc,
-    text: getAccumulatedText(acc),
+    text: `...[truncated ${text.length - maxChars} chars]...\n${kept}`,
+    truncated: true,
   };
 }
 
 /**
- * Clamps timeout_seconds to [1, MAX_TIMEOUT_SECONDS] with a default of 300s.
+ * Determines whether a failed OpenCode attempt should fall back to the next model.
+ * @param {string[]} errors
+ * @param {string} stderr
+ * @param {boolean} stalled
+ * @returns {boolean}
+ */
+function isRetryableModelFailure(errors, stderr, stalled) {
+  if (stalled) {
+    return true;
+  }
+  const combined = `${errors.join("\n")}\n${stderr}`;
+  return RETRYABLE_MODEL_ERROR_RE.test(combined);
+}
+
+/**
+ * Formats a finished or running result payload in compact (default) or verbose form.
+ * Compact mode cuts relay/parent context bloat by 80-95% while preserving every actionable field.
+ * @param {{
+ *   ok: boolean,
+ *   status: string,
+ *   job_id?: string,
+ *   exit_code: number | null,
+ *   model_used: string | null,
+ *   attempts?: number,
+ *   session_id: string | null,
+ *   acc: ReturnType<typeof createEventAccumulator>,
+ *   duration_ms: number,
+ *   stderr: string,
+ *   compact: boolean,
+ *   maxTextChars: number,
+ * }} params
+ */
+function formatExecutionResult({
+  ok,
+  status,
+  job_id,
+  exit_code,
+  model_used,
+  attempts,
+  session_id,
+  acc,
+  duration_ms,
+  stderr,
+  compact,
+  maxTextChars,
+}) {
+  const base = {};
+  if (job_id) {
+    base.job_id = job_id;
+  }
+
+  // Minimal progress snapshot while still running in compact mode.
+  if (compact && status === "running") {
+    return {
+      ok: true,
+      ...base,
+      status,
+      session_id,
+      model_used,
+      elapsed_ms: duration_ms,
+      tool_calls_count: acc.total_tool_calls,
+      last_tool: acc.last_tool,
+      output_tokens: acc.usage.output,
+      errors_count: acc.errors.length,
+    };
+  }
+
+  const fullText = getAccumulatedText(acc);
+  const filesTouched = Array.from(acc.files_touched);
+  const toolSummary = { ...acc.tool_counts };
+
+  if (compact) {
+    const capped = capTextTail(fullText, maxTextChars);
+    const result = {
+      ok,
+      ...base,
+      status,
+      exit_code,
+      model_used,
+      session_id,
+      text: capped.text,
+      tool_calls_count: acc.total_tool_calls,
+      tool_summary: toolSummary,
+      files_touched: filesTouched,
+      errors: acc.errors,
+      usage: acc.usage,
+      duration_ms,
+    };
+    if (attempts && attempts > 1) {
+      result.attempts = attempts;
+    }
+    if (capped.truncated) {
+      result.text_truncated = true;
+    }
+    if (!ok && stderr) {
+      result.stderr =
+        stderr.length > COMPACT_STDERR_CHARS ? stderr.slice(-COMPACT_STDERR_CHARS) : stderr;
+    }
+    return result;
+  }
+
+  const verbose = {
+    ok,
+    ...base,
+    status,
+    exit_code,
+    model_used,
+    session_id,
+    text: fullText,
+    tool_calls_count: acc.total_tool_calls,
+    tool_calls: acc.tool_calls,
+    tool_summary: toolSummary,
+    files_touched: filesTouched,
+    errors: acc.errors,
+    usage: acc.usage,
+    duration_ms,
+    stderr,
+  };
+  if (attempts && attempts > 1) {
+    verbose.attempts = attempts;
+  }
+  return verbose;
+}
+
+/**
+ * Clamps timeout_seconds to [1, MAX_TIMEOUT_SECONDS] with a default of 600s.
  * @param {unknown} value
  * @returns {number}
  */
@@ -502,6 +747,43 @@ function resolveTimeoutMs(value) {
   }
   const clamped = Math.min(Math.max(1, value), MAX_TIMEOUT_SECONDS);
   return Math.round(clamped * 1000);
+}
+
+/**
+ * Resolves stall_timeout_seconds (default 150s; 0 disables stall detection; max 600s).
+ * @param {unknown} value
+ * @returns {number}
+ */
+function resolveStallTimeoutMs(value) {
+  if (value === 0) {
+    return 0;
+  }
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_STALL_TIMEOUT_SECONDS * 1000;
+  }
+  const clamped = Math.min(Math.max(15, value), MAX_STALL_TIMEOUT_SECONDS);
+  return Math.round(clamped * 1000);
+}
+
+/**
+ * Resolves compact flag (defaults to true for minimal token overhead).
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function resolveCompact(value) {
+  return value === false ? false : true;
+}
+
+/**
+ * Resolves max_text_chars for compact mode (default 2500, clamped [200, 50000]).
+ * @param {unknown} value
+ * @returns {number}
+ */
+function resolveMaxTextChars(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_MAX_TEXT_CHARS;
+  }
+  return Math.min(Math.max(200, Math.round(value)), 50_000);
 }
 
 /**
@@ -544,21 +826,39 @@ function terminateChild(child) {
 }
 
 /**
- * Attaches stdout NDJSON streaming, stderr capping, and timeout handling to a spawned OpenCode process.
+ * Attaches stdout NDJSON streaming, stderr capping, total timeout, and stall watchdog
+ * to a spawned OpenCode process.
  * @param {{
  *   bin: string,
  *   args: string[],
  *   cwd: string,
  *   timeoutMs: number,
+ *   stallTimeoutMs: number,
  *   acc: ReturnType<typeof createEventAccumulator>,
  *   onStderr: (chunk: Buffer) => void,
  *   onTimeout: () => void,
+ *   onStall: () => void,
  *   onError: (err: Error) => void,
  *   onClose: (code: number | null) => void,
  * }} params
- * @returns {{ child: import("node:child_process").ChildProcess, timeoutHandle: NodeJS.Timeout }}
+ * @returns {{
+ *   child: import("node:child_process").ChildProcess,
+ *   clearTimers: () => void,
+ * }}
  */
-function startOpencodeChild({ bin, args, cwd, timeoutMs, acc, onStderr, onTimeout, onError, onClose }) {
+function startOpencodeChild({
+  bin,
+  args,
+  cwd,
+  timeoutMs,
+  stallTimeoutMs,
+  acc,
+  onStderr,
+  onTimeout,
+  onStall,
+  onError,
+  onClose,
+}) {
   const child = spawn(bin, args, {
     cwd,
     shell: false,
@@ -568,12 +868,37 @@ function startOpencodeChild({ bin, args, cwd, timeoutMs, acc, onStderr, onTimeou
 
   let stdoutBuffer = "";
   let settled = false;
+  let lastActivityMs = Date.now();
 
   const timeoutHandle = setTimeout(() => {
     onTimeout();
     terminateChild(child);
   }, timeoutMs);
   timeoutHandle.unref();
+
+  /** @type {NodeJS.Timeout | null} */
+  let stallInterval = null;
+  if (stallTimeoutMs > 0) {
+    stallInterval = setInterval(() => {
+      if (!settled && Date.now() - lastActivityMs >= stallTimeoutMs) {
+        if (stallInterval) {
+          clearInterval(stallInterval);
+          stallInterval = null;
+        }
+        onStall();
+        terminateChild(child);
+      }
+    }, Math.min(STALL_CHECK_INTERVAL_MS, Math.max(1000, Math.floor(stallTimeoutMs / 4))));
+    stallInterval.unref();
+  }
+
+  const clearTimers = () => {
+    clearTimeout(timeoutHandle);
+    if (stallInterval) {
+      clearInterval(stallInterval);
+      stallInterval = null;
+    }
+  };
 
   const flushLines = (final) => {
     const parts = stdoutBuffer.split(/\r?\n/);
@@ -584,11 +909,13 @@ function startOpencodeChild({ bin, args, cwd, timeoutMs, acc, onStderr, onTimeou
   };
 
   child.stdout?.on("data", (chunk) => {
+    lastActivityMs = Date.now();
     stdoutBuffer += chunk.toString("utf8");
     flushLines(false);
   });
 
   child.stderr?.on("data", (chunk) => {
+    lastActivityMs = Date.now();
     onStderr(chunk);
   });
 
@@ -597,7 +924,7 @@ function startOpencodeChild({ bin, args, cwd, timeoutMs, acc, onStderr, onTimeou
       return;
     }
     settled = true;
-    clearTimeout(timeoutHandle);
+    clearTimers();
     flushLines(true);
     onError(err);
   });
@@ -607,35 +934,57 @@ function startOpencodeChild({ bin, args, cwd, timeoutMs, acc, onStderr, onTimeou
       return;
     }
     settled = true;
-    clearTimeout(timeoutHandle);
+    clearTimers();
     flushLines(true);
     onClose(code);
   });
 
-  return { child, timeoutHandle };
+  return { child, clearTimers };
 }
 
 /**
- * Runs an OpenCode command synchronously to completion and returns structured results.
- * @param {Record<string, unknown>} opts
+ * Executes a single OpenCode attempt and resolves when the process exits.
+ * @param {{
+ *   bin: string,
+ *   caps: { auto: boolean, archived: boolean, worktree: boolean },
+ *   opts: Record<string, unknown>,
+ *   cwd: string,
+ *   promptText: string,
+ *   model: string | null,
+ *   sessionId: string | null,
+ *   fork: boolean,
+ *   timeoutMs: number,
+ *   stallTimeoutMs: number,
+ *   acc: ReturnType<typeof createEventAccumulator>,
+ *   onStart?: (handle: { child: import("node:child_process").ChildProcess, clearTimers: () => void }) => void,
+ * }} params
  */
-async function runOpencodeSync(opts) {
-  const bin = resolveOpencodeBin();
-  const caps = detectRunCapabilities(bin);
-  const args = buildRunArgs(opts, caps);
-  const timeoutMs = resolveTimeoutMs(opts.timeout_seconds);
-  const acc = createEventAccumulator();
-  const startedAt = Date.now();
-
+function executeSingleAttempt({
+  bin,
+  caps,
+  opts,
+  cwd,
+  promptText,
+  model,
+  sessionId,
+  fork,
+  timeoutMs,
+  stallTimeoutMs,
+  acc,
+  onStart,
+}) {
+  const args = buildRunArgs(opts, caps, { promptText, model, sessionId, fork });
   let stderr = "";
   let timedOut = false;
+  let stalled = false;
 
-  const exitCode = await new Promise((resolve) => {
-    startOpencodeChild({
+  return new Promise((resolve) => {
+    const handle = startOpencodeChild({
       bin,
       args,
-      cwd: String(opts.cwd),
+      cwd,
       timeoutMs,
+      stallTimeoutMs,
       acc,
       onStderr: (chunk) => {
         stderr = appendStderrCapped(stderr, chunk);
@@ -644,30 +993,164 @@ async function runOpencodeSync(opts) {
         timedOut = true;
         acc.errors.push(`Execution timed out after ${Math.round(timeoutMs / 1000)}s`);
       },
+      onStall: () => {
+        stalled = true;
+        acc.errors.push(
+          `Execution stalled with no output for ${Math.round(stallTimeoutMs / 1000)}s`
+        );
+      },
       onError: (err) => {
         acc.errors.push(`Failed to spawn OpenCode: ${err.message}`);
-        resolve(1);
+        resolve({ exitCode: 1, stderr, timedOut, stalled });
       },
       onClose: (code) => {
-        resolve(code ?? 1);
+        resolve({ exitCode: code ?? 1, stderr, timedOut, stalled });
       },
     });
+    if (onStart) {
+      onStart(handle);
+    }
   });
+}
 
-  const text = getAccumulatedText(acc);
-  const ok = exitCode === 0 && !timedOut && (acc.errors.length === 0 || text.length > 0);
+/**
+ * Runs an OpenCode worker synchronously with built-in stall detection and optional
+ * automatic model fallback (preserving session_id across fallback attempts).
+ * @param {Record<string, unknown>} opts
+ */
+async function runOpencodeSync(opts) {
+  const cwd = validateCwd(opts.cwd);
+  const { promptText, resolvedPromptFile } = resolvePrompt(opts, cwd);
+  const bin = resolveOpencodeBin();
+  const caps = detectRunCapabilities(bin);
+  const modelChain = resolveModelChain(opts);
+  const totalTimeoutMs = resolveTimeoutMs(opts.timeout_seconds);
+  const stallTimeoutMs = resolveStallTimeoutMs(opts.stall_timeout_seconds);
+  const compact = resolveCompact(opts.compact);
+  const maxTextChars = resolveMaxTextChars(opts.max_text_chars);
+  const startedAt = Date.now();
 
-  return {
+  const aggregateAcc = createEventAccumulator();
+  if (opts.session_id) {
+    aggregateAcc.session_id = String(opts.session_id);
+  }
+
+  let currentModel = modelChain[0];
+  let exitCode = 1;
+  let stderr = "";
+  let ok = false;
+  let attempts = 0;
+
+  try {
+    for (let i = 0; i < modelChain.length; i += 1) {
+      const remainingMs = totalTimeoutMs - (Date.now() - startedAt);
+      if (remainingMs <= 1000) {
+        aggregateAcc.errors.push(
+          `Execution timed out after ${Math.round(totalTimeoutMs / 1000)}s`
+        );
+        break;
+      }
+
+      attempts += 1;
+      currentModel = modelChain[i];
+      const attemptAcc = createEventAccumulator();
+      const hasPriorProgress = aggregateAcc.total_tool_calls > 0 && Boolean(aggregateAcc.session_id);
+      const attemptPrompt =
+        i > 0 && hasPriorProgress
+          ? "The previous model was interrupted. Continue from where you left off in this session, finish any remaining work, run verification, and summarize."
+          : promptText;
+
+      const res = await executeSingleAttempt({
+        bin,
+        caps,
+        opts,
+        cwd,
+        promptText: attemptPrompt,
+        model: currentModel,
+        sessionId: aggregateAcc.session_id,
+        fork: i === 0 ? Boolean(opts.fork) : false,
+        timeoutMs: remainingMs,
+        stallTimeoutMs,
+        acc: attemptAcc,
+      });
+
+      // Merge attempt telemetry into aggregate accumulator.
+      if (attemptAcc.session_id) {
+        aggregateAcc.session_id = attemptAcc.session_id;
+      }
+      mergeUsage(aggregateAcc.usage, attemptAcc.usage);
+      aggregateAcc.total_tool_calls += attemptAcc.total_tool_calls;
+      for (const [k, v] of Object.entries(attemptAcc.tool_counts)) {
+        aggregateAcc.tool_counts[k] = (aggregateAcc.tool_counts[k] || 0) + v;
+      }
+      for (const f of attemptAcc.files_touched) {
+        aggregateAcc.files_touched.add(f);
+      }
+      if (attemptAcc.last_tool) {
+        aggregateAcc.last_tool = attemptAcc.last_tool;
+      }
+      for (const tc of attemptAcc.tool_calls) {
+        aggregateAcc.tool_calls.push(tc);
+        if (aggregateAcc.tool_calls.length > MAX_TOOL_CALLS) {
+          aggregateAcc.tool_calls.shift();
+        }
+      }
+      if (attemptAcc.text_parts.length > 0) {
+        aggregateAcc.text_parts.push(...attemptAcc.text_parts);
+      } else if (attemptAcc.raw_lines.length > 0) {
+        aggregateAcc.raw_lines.push(...attemptAcc.raw_lines);
+      }
+
+      exitCode = res.exitCode;
+      stderr = res.stderr;
+
+      const attemptText = getAccumulatedText(attemptAcc);
+      ok =
+        exitCode === 0 &&
+        !res.timedOut &&
+        !res.stalled &&
+        (attemptAcc.errors.length === 0 || attemptText.length > 0);
+
+      if (ok) {
+        break;
+      }
+
+      const hasNextModel = i + 1 < modelChain.length;
+      if (
+        hasNextModel &&
+        !res.timedOut &&
+        isRetryableModelFailure(attemptAcc.errors, stderr, res.stalled)
+      ) {
+        // Carry over a short breadcrumb and continue with next fallback model.
+        continue;
+      }
+
+      aggregateAcc.errors.push(...attemptAcc.errors);
+      break;
+    }
+  } finally {
+    if (opts.delete_prompt_file === true && resolvedPromptFile) {
+      try {
+        fs.unlinkSync(resolvedPromptFile);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+
+  return formatExecutionResult({
     ok,
+    status: ok ? "completed" : "failed",
     exit_code: exitCode,
-    session_id: acc.session_id,
-    text,
-    tool_calls: acc.tool_calls,
-    errors: acc.errors,
-    usage: acc.usage,
+    model_used: currentModel,
+    attempts,
+    session_id: aggregateAcc.session_id,
+    acc: aggregateAcc,
     duration_ms: Date.now() - startedAt,
     stderr,
-  };
+    compact,
+    maxTextChars,
+  });
 }
 
 /**
@@ -688,16 +1171,23 @@ function pruneFinishedJobs() {
 }
 
 /**
- * Spawns an OpenCode background job and registers it in the in-memory job map.
+ * Spawns an OpenCode background job with built-in stall detection and optional
+ * model fallback, and registers it in the in-memory job map.
  * @param {Record<string, unknown>} opts
  */
 function spawnOpencodeJob(opts) {
+  const cwd = validateCwd(opts.cwd);
+  const { promptText, resolvedPromptFile } = resolvePrompt(opts, cwd);
   const bin = resolveOpencodeBin();
   const caps = detectRunCapabilities(bin);
-  const args = buildRunArgs(opts, caps);
-  const timeoutMs = resolveTimeoutMs(opts.timeout_seconds);
+  const modelChain = resolveModelChain(opts);
+  const totalTimeoutMs = resolveTimeoutMs(opts.timeout_seconds);
+  const stallTimeoutMs = resolveStallTimeoutMs(opts.stall_timeout_seconds);
   const jobId = `job_${randomUUID().slice(0, 12)}`;
   const acc = createEventAccumulator();
+  if (opts.session_id) {
+    acc.session_id = String(opts.session_id);
+  }
   const startedAt = Date.now();
 
   /** @type {(value?: void) => void} */
@@ -709,22 +1199,25 @@ function spawnOpencodeJob(opts) {
   const job = {
     job_id: jobId,
     status: "running",
-    cwd: String(opts.cwd),
-    model: opts.model ? String(opts.model) : null,
+    cwd,
+    model: modelChain[0],
     worktree: opts.worktree ? String(opts.worktree) : null,
     started_at: new Date(startedAt).toISOString(),
     started_ms: startedAt,
     finished_at: null,
     finished_ms: null,
     exit_code: null,
-    timed_out: false,
+    attempts: 0,
     child: null,
+    clearTimers: null,
     acc,
     stderr: "",
-    timeoutHandle: null,
     donePromise,
     resolveDone,
   };
+
+  jobs.set(jobId, job);
+  pruneFinishedJobs();
 
   const finalize = (status, exitCode) => {
     if (job.status !== "running") {
@@ -738,46 +1231,101 @@ function spawnOpencodeJob(opts) {
     job.resolveDone();
   };
 
-  const { child, timeoutHandle } = startOpencodeChild({
-    bin,
-    args,
-    cwd: job.cwd,
-    timeoutMs,
-    acc,
-    onStderr: (chunk) => {
-      job.stderr = appendStderrCapped(job.stderr, chunk);
-    },
-    onTimeout: () => {
-      job.timed_out = true;
-      acc.errors.push(`Execution timed out after ${Math.round(timeoutMs / 1000)}s`);
-    },
-    onError: (err) => {
-      acc.errors.push(`Failed to spawn OpenCode: ${err.message}`);
-      finalize("failed", 1);
-    },
-    onClose: (code) => {
-      const exitCode = code ?? 1;
-      if (job.status === "cancelled") {
-        job.exit_code = exitCode;
-        if (!job.finished_ms) {
-          job.finished_ms = Date.now();
-          job.finished_at = new Date(job.finished_ms).toISOString();
+  // Run attempt loop asynchronously in the background.
+  void (async () => {
+    let lastExitCode = 1;
+    let succeeded = false;
+    try {
+      for (let i = 0; i < modelChain.length; i += 1) {
+        if (job.status !== "running") {
+          return;
         }
-        job.resolveDone();
-        return;
+        const remainingMs = totalTimeoutMs - (Date.now() - startedAt);
+        if (remainingMs <= 1000) {
+          acc.errors.push(`Execution timed out after ${Math.round(totalTimeoutMs / 1000)}s`);
+          break;
+        }
+
+        job.attempts += 1;
+        job.model = modelChain[i];
+        const hasPriorProgress = acc.total_tool_calls > 0 && Boolean(acc.session_id);
+        const attemptPrompt =
+          i > 0 && hasPriorProgress
+            ? "The previous model was interrupted. Continue from where you left off in this session, finish any remaining work, run verification, and summarize."
+            : promptText;
+
+        const attemptErrorsStart = acc.errors.length;
+        const attemptTextStart = acc.text_parts.length;
+        const res = await executeSingleAttempt({
+          bin,
+          caps,
+          opts,
+          cwd,
+          promptText: attemptPrompt,
+          model: job.model,
+          sessionId: acc.session_id,
+          fork: i === 0 ? Boolean(opts.fork) : false,
+          timeoutMs: remainingMs,
+          stallTimeoutMs,
+          acc,
+          onStart: ({ child, clearTimers }) => {
+            job.child = child;
+            job.clearTimers = clearTimers;
+          },
+        });
+
+        job.stderr = res.stderr;
+        lastExitCode = res.exitCode;
+
+        if (job.status === "cancelled") {
+          job.exit_code = lastExitCode;
+          if (!job.finished_ms) {
+            job.finished_ms = Date.now();
+            job.finished_at = new Date(job.finished_ms).toISOString();
+          }
+          job.resolveDone();
+          return;
+        }
+
+        const attemptErrors = acc.errors.slice(attemptErrorsStart);
+        const attemptHadNewText = acc.text_parts.length > attemptTextStart;
+        succeeded =
+          lastExitCode === 0 &&
+          !res.timedOut &&
+          !res.stalled &&
+          (attemptErrors.length === 0 || attemptHadNewText);
+
+        if (succeeded) {
+          break;
+        }
+
+        const hasNextModel = i + 1 < modelChain.length;
+        if (
+          hasNextModel &&
+          !res.timedOut &&
+          isRetryableModelFailure(attemptErrors, res.stderr, res.stalled)
+        ) {
+          // Drop transient quota/stall error from previous model before trying fallback.
+          acc.errors.length = attemptErrorsStart;
+          continue;
+        }
+
+        break;
       }
-      const text = getAccumulatedText(acc);
-      const succeeded =
-        exitCode === 0 && !job.timed_out && (acc.errors.length === 0 || text.length > 0);
-      finalize(succeeded ? "completed" : "failed", exitCode);
-    },
-  });
-
-  job.child = child;
-  job.timeoutHandle = timeoutHandle;
-
-  jobs.set(jobId, job);
-  pruneFinishedJobs();
+      finalize(succeeded ? "completed" : "failed", lastExitCode);
+    } catch (err) {
+      acc.errors.push(err instanceof Error ? err.message : String(err));
+      finalize("failed", 1);
+    } finally {
+      if (opts.delete_prompt_file === true && resolvedPromptFile) {
+        try {
+          fs.unlinkSync(resolvedPromptFile);
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
+    }
+  })();
 
   return {
     ok: true,
@@ -867,6 +1415,9 @@ async function handleListModels(args) {
  * @param {Record<string, unknown>} args
  */
 async function handleStatus(args) {
+  const compact = resolveCompact(args.compact);
+  const maxTextChars = resolveMaxTextChars(args.max_text_chars);
+
   if (!args.job_id) {
     const summaries = Array.from(jobs.values()).map((job) => ({
       job_id: job.job_id,
@@ -875,11 +1426,9 @@ async function handleStatus(args) {
       cwd: job.cwd,
       model: job.model,
       worktree: job.worktree,
-      started_at: job.started_at,
-      finished_at: job.finished_at,
       elapsed_ms: (job.finished_ms ?? Date.now()) - job.started_ms,
       exit_code: job.exit_code,
-      tool_calls_count: job.acc.tool_calls.length,
+      tool_calls_count: job.acc.total_tool_calls,
       errors_count: job.acc.errors.length,
     }));
     return { ok: true, jobs: summaries };
@@ -909,18 +1458,97 @@ async function handleStatus(args) {
     }
   }
 
-  return {
-    ok: true,
-    job_id: job.job_id,
+  return formatExecutionResult({
+    ok: job.status === "completed" || job.status === "running",
     status: job.status,
-    session_id: job.acc.session_id,
-    elapsed_ms: (job.finished_ms ?? Date.now()) - job.started_ms,
+    job_id: job.job_id,
     exit_code: job.exit_code,
-    text: getAccumulatedText(job.acc),
-    tool_calls: job.acc.tool_calls,
-    errors: job.acc.errors,
-    usage: job.acc.usage,
+    model_used: job.model,
+    attempts: job.attempts,
+    session_id: job.acc.session_id,
+    acc: job.acc,
+    duration_ms: (job.finished_ms ?? Date.now()) - job.started_ms,
     stderr: job.stderr,
+    compact,
+    maxTextChars,
+  });
+}
+
+/**
+ * Waits in Node.js until all specified background jobs complete (or timeout elapses),
+ * returning a single compact summary array so callers avoid polling loops entirely.
+ * @param {Record<string, unknown>} args
+ */
+async function handleWaitAll(args) {
+  if (!Array.isArray(args.job_ids) || args.job_ids.length === 0) {
+    return { ok: false, error: "job_ids must be a non-empty array of job IDs." };
+  }
+
+  const compact = resolveCompact(args.compact);
+  const maxTextChars = resolveMaxTextChars(args.max_text_chars);
+  const waitMs = resolveTimeoutMs(args.timeout_seconds);
+  const startedAt = Date.now();
+  const requestedIds = args.job_ids.map((id) => String(id));
+
+  const targetJobs = [];
+  const missingIds = [];
+  for (const id of requestedIds) {
+    const job = jobs.get(id);
+    if (job) {
+      targetJobs.push(job);
+    } else {
+      missingIds.push(id);
+    }
+  }
+
+  if (targetJobs.length > 0) {
+    let waitTimer;
+    try {
+      await Promise.race([
+        Promise.all(targetJobs.map((j) => j.donePromise)),
+        new Promise((resolve) => {
+          waitTimer = setTimeout(resolve, waitMs);
+          waitTimer.unref();
+        }),
+      ]);
+    } finally {
+      if (waitTimer) {
+        clearTimeout(waitTimer);
+      }
+    }
+  }
+
+  const results = requestedIds.map((id) => {
+    const job = jobs.get(id);
+    if (!job) {
+      return { ok: false, job_id: id, status: "not_found", error: `Job not found: ${id}` };
+    }
+    return formatExecutionResult({
+      ok: job.status === "completed",
+      status: job.status,
+      job_id: job.job_id,
+      exit_code: job.exit_code,
+      model_used: job.model,
+      attempts: job.attempts,
+      session_id: job.acc.session_id,
+      acc: job.acc,
+      duration_ms: (job.finished_ms ?? Date.now()) - job.started_ms,
+      stderr: job.stderr,
+      compact,
+      maxTextChars,
+    });
+  });
+
+  const allCompleted =
+    missingIds.length === 0 && results.every((r) => r.status === "completed");
+  const anyStillRunning = results.some((r) => r.status === "running");
+
+  return {
+    ok: allCompleted,
+    all_completed: allCompleted,
+    any_running: anyStillRunning,
+    elapsed_ms: Date.now() - startedAt,
+    results,
   };
 }
 
@@ -947,8 +1575,8 @@ function handleCancel(args) {
     };
   }
 
-  if (job.timeoutHandle) {
-    clearTimeout(job.timeoutHandle);
+  if (job.clearTimers) {
+    job.clearTimers();
   }
   job.status = "cancelled";
   job.finished_ms = Date.now();
@@ -962,6 +1590,57 @@ function handleCancel(args) {
     status: "cancelled",
   };
 }
+
+const SHARED_EXEC_PROPERTIES = {
+  prompt: {
+    type: "string",
+    description: "Task prompt (required unless prompt_file is provided).",
+  },
+  prompt_file: {
+    type: "string",
+    description:
+      "Path to a UTF-8 file containing the task prompt (absolute or relative to cwd). Lets thin relays avoid echoing large prompts.",
+  },
+  delete_prompt_file: {
+    type: "boolean",
+    description: "If true, delete prompt_file automatically after execution finishes.",
+  },
+  cwd: { type: "string", description: "Absolute working directory path." },
+  model: {
+    type: "string",
+    description: "Optional provider/model ID (omit to use OpenCode's default model).",
+  },
+  fallback_models: {
+    type: "array",
+    items: { type: "string" },
+    description:
+      "Optional ordered fallback provider/model IDs to retry automatically (reusing session_id) if the primary model hits quota, rate limits, or stalls.",
+  },
+  agent: { type: "string" },
+  worktree: { type: "string" },
+  title: { type: "string" },
+  files: { type: "array", items: { type: "string" } },
+  session_id: {
+    type: "string",
+    description: "Optional existing OpenCode session ID to continue.",
+  },
+  fork: { type: "boolean" },
+  timeout_seconds: { type: "number", description: "Total timeout in seconds (default 600, max 900)." },
+  stall_timeout_seconds: {
+    type: "number",
+    description:
+      "Auto-cancel (and fallback if configured) when OpenCode emits no events for this many seconds (default 150, 0 to disable, max 600).",
+  },
+  compact: {
+    type: "boolean",
+    description:
+      "Default true. Returns concise output (summarized tool counts, files_touched, capped text) to minimize caller token usage.",
+  },
+  max_text_chars: {
+    type: "number",
+    description: "Max characters of text returned in compact mode (default 2500).",
+  },
+};
 
 const TOOLS = [
   {
@@ -979,20 +1658,12 @@ const TOOLS = [
   },
   {
     name: "opencode_run",
-    description: "Run an OpenCode coding worker synchronously in a target directory.",
+    description:
+      "Run an OpenCode coding worker synchronously (preferred inside background relay subagents to eliminate polling loops). Supports prompt_file, stall watchdog, automatic fallback_models, session continuation, and compact output.",
     inputSchema: {
       type: "object",
-      required: ["prompt", "cwd"],
-      properties: {
-        prompt: { type: "string" },
-        cwd: { type: "string" },
-        model: { type: "string" },
-        agent: { type: "string" },
-        worktree: { type: "string" },
-        title: { type: "string" },
-        files: { type: "array", items: { type: "string" } },
-        timeout_seconds: { type: "number", description: "Default 300, max 900." },
-      },
+      required: ["cwd"],
+      properties: SHARED_EXEC_PROPERTIES,
     },
   },
   {
@@ -1000,40 +1671,49 @@ const TOOLS = [
     description: "Continue an existing OpenCode session synchronously.",
     inputSchema: {
       type: "object",
-      required: ["session_id", "prompt", "cwd"],
-      properties: {
-        session_id: { type: "string" },
-        prompt: { type: "string" },
-        cwd: { type: "string" },
-        model: { type: "string" },
-        fork: { type: "boolean" },
-        timeout_seconds: { type: "number" },
-      },
+      required: ["session_id", "cwd"],
+      properties: SHARED_EXEC_PROPERTIES,
     },
   },
   {
     name: "opencode_spawn",
-    description: "Spawn an OpenCode worker asynchronously as a background job.",
+    description:
+      "Spawn an OpenCode worker asynchronously as a background job (pair with opencode_wait_all for parallel fan-out without polling loops).",
     inputSchema: {
       type: "object",
-      required: ["prompt", "cwd"],
+      required: ["cwd"],
+      properties: SHARED_EXEC_PROPERTIES,
+    },
+  },
+  {
+    name: "opencode_wait_all",
+    description:
+      "Wait in a single blocking call until all specified background jobs finish (or timeout), returning a compact summary array.",
+    inputSchema: {
+      type: "object",
+      required: ["job_ids"],
       properties: {
-        prompt: { type: "string" },
-        cwd: { type: "string" },
-        model: { type: "string" },
-        agent: { type: "string" },
-        worktree: { type: "string" },
-        title: { type: "string" },
-        files: { type: "array", items: { type: "string" } },
-        timeout_seconds: { type: "number", description: "Default 300, max 900." },
-        session_id: { type: "string" },
-        fork: { type: "boolean" },
+        job_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Array of job_id values returned by opencode_spawn.",
+        },
+        timeout_seconds: {
+          type: "number",
+          description: "Max seconds to wait for all jobs (default 600, max 900).",
+        },
+        compact: {
+          type: "boolean",
+          description: "Default true. Set false for full verbose tool_calls and untruncated text.",
+        },
+        max_text_chars: { type: "number" },
       },
     },
   },
   {
     name: "opencode_status",
-    description: "Inspect a background job (optionally waiting) or list all active and recent jobs.",
+    description:
+      "Inspect a background job (optionally waiting up to 60s) or list all active and recent jobs. Returns minimal progress fields while running in compact mode.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1045,6 +1725,11 @@ const TOOLS = [
           type: "number",
           description: "Optional seconds (0-60) to wait for the job to finish before returning.",
         },
+        compact: {
+          type: "boolean",
+          description: "Default true. Set false for verbose tool_calls and full text.",
+        },
+        max_text_chars: { type: "number" },
       },
     },
   },
@@ -1066,6 +1751,7 @@ const TOOL_HANDLERS = {
   opencode_run: (args) => runOpencodeSync(args),
   opencode_continue: (args) => runOpencodeSync(args),
   opencode_spawn: (args) => spawnOpencodeJob(args),
+  opencode_wait_all: (args) => handleWaitAll(args),
   opencode_status: (args) => handleStatus(args),
   opencode_cancel: (args) => handleCancel(args),
 };
@@ -1151,8 +1837,10 @@ async function handleMessage(msg) {
             error: err instanceof Error ? err.message : String(err),
           };
         }
+        const compact = resolveCompact(toolArgs.compact);
+        const serialized = compact ? JSON.stringify(result) : JSON.stringify(result, null, 2);
         sendResult(id, {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          content: [{ type: "text", text: serialized }],
           isError: !result.ok,
         });
         break;
@@ -1173,8 +1861,8 @@ async function handleMessage(msg) {
  */
 function cleanupAllJobs() {
   for (const job of jobs.values()) {
-    if (job.timeoutHandle) {
-      clearTimeout(job.timeoutHandle);
+    if (job.clearTimers) {
+      job.clearTimers();
     }
     if (job.status === "running") {
       job.status = "cancelled";

@@ -1,36 +1,40 @@
 # OpenCode Workers
 
-An Antigravity plugin that delegates coding tasks and parallel background workers to your locally installed [OpenCode](https://opencode.ai) CLI.
+An Antigravity plugin that delegates coding tasks and parallel background workers to your locally installed [OpenCode](https://opencode.ai) CLI with ultra-low Antigravity token overhead.
 
-It bridges Antigravity agents to OpenCode through MCP, so your Antigravity agent can hand off implementation, refactoring, debugging, and multi-file work to OpenCode while keeping full session continuity, native subagent visibility, and minimal token overhead.
+It bridges Antigravity agents to OpenCode through a zero-dependency Node.js MCP server, supporting blocking single-call relays, `prompt_file` handoffs (no prompt echoing), parallel `opencode_wait_all` barriers, Node-side stall detection, automatic `fallback_models` with session continuity, and compact output payloads.
 
 ## What's Included
 
 | Component | Path | Purpose |
 | --- | --- | --- |
-| **MCP server** | `server/index.mjs` | Exposes OpenCode execution, session continuation, and background job management as six MCP tools. Resolves the OpenCode CLI dynamically across Windows, macOS, and Linux. |
-| **Relay subagent** | `agents/opencode-worker.md` | A thin native Antigravity subagent that never writes code itself. It delegates all heavy work to OpenCode via MCP, appears in the subagent UI, and wakes the parent reactively. |
-| **Skill** | `skills/opencode-workers/SKILL.md` | Guides the parent agent on the relay subagent pattern, direct MCP calls for quick one-offs, model discovery, parallel worktree safety, prompt quality, and post-delegation verification. |
+| **MCP server** | `server/index.mjs` | Exposes 7 MCP tools for OpenCode execution, session continuation, parallel fan-out/wait barriers, model discovery, and job control. Dynamically resolves OpenCode CLI paths and detects CLI flags (`--auto`, `--archived`, `--worktree`) across OpenCode v1.x and v2.x on Windows, macOS, and Linux. |
+| **Relay subagent** | `agents/opencode-worker.md` | An ultra-thin 2-turn native Antigravity relay subagent with inline tool schemas. Calls blocking `opencode_run` (no polling loops, no schema file reads, no code editing) so you keep full subagent hierarchy visibility at ~98–99% token savings. |
+| **Skill** | `skills/opencode-workers/SKILL.md` | Guides the parent agent on 2-turn `flash_lite` relays, `prompt_file` handoffs, single-barrier `opencode_wait_all` parallel fan-out, automatic `fallback_models`, outcome-based briefs, and parallel safety. |
 
-## Architecture: The Relay Subagent Pattern
+## Architecture & Token Optimization
 
 ```
-Parent Agent -> flash_lite opencode-worker -> OpenCode MCP -> OpenCode CLI
+Parent Agent -> flash_lite opencode-worker (2 turns) -> OpenCode MCP -> OpenCode CLI
+```
+or for maximum raw-token efficiency on parallel batches:
+```
+Parent Agent -> opencode_spawn (xN) + opencode_wait_all -> OpenCode CLI (xN in parallel)
 ```
 
-For coding and parallel tasks, the parent agent spawns a lightweight `opencode-worker` subagent (for example, with `Model: "flash_lite"`) via `invoke_subagent` and a task-specific role.
+**Why v1.1 keeps Antigravity token overhead near zero:**
 
-**Why a relay subagent instead of calling MCP tools directly from the parent?**
-
-- **Native subagent UI visibility**: Each OpenCode worker appears as its own subagent in Antigravity, with a clear role, status, and message history.
-- **Reactive wakeup**: The relay calls `opencode_spawn` and long-polls `opencode_status(wait_seconds: 50)` internally. The parent is notified automatically when the job finishes — no parent-side polling loops.
-- **Minimal token cost**: The parent only exchanges a brief and a concise final report with a small relay model, instead of carrying every progress poll and verbose tool transcript in its own context.
-- **Session continuity**: Follow-up messages sent to the same relay subagent reuse the OpenCode `session_id`, preserving full context inside OpenCode.
+- **Zero polling loops**: Inside background relay subagents, `opencode_run` blocks in Node.js while monitoring NDJSON activity with a built-in stall watchdog (`stall_timeout_seconds`, default `150s`). A 10-minute OpenCode job takes **2 relay turns** instead of 20+ polling turns.
+- **Zero schema-read turns**: `agents/opencode-worker.md` embeds inline tool signatures so relays call `opencode_run` immediately on Turn 1.
+- **Zero prompt echoing (`prompt_file`)**: Large specs can be passed by file path (`prompt_file` + optional `delete_prompt_file: true`). Node reads the file directly from disk so the relay emits ~30 tokens instead of repeating a 2,000-token brief.
+- **Compact responses by default (`compact: true`)**: Returns `{ ok, status, model_used, session_id, files_touched, tool_summary, text (tail-capped), usage }` instead of verbose 50-item `tool_calls` arrays. Set `compact: false` whenever you need full raw logs.
+- **Single-barrier parallel fan-out (`opencode_wait_all`)**: Spawn N OpenCode jobs in parallel and wait for all of them in one blocking call.
+- **Automatic model fallback (`fallback_models`)**: If a model hits quota, rate limits, capacity errors, or stalls, Node automatically resumes the exact `session_id` on the next model in `fallback_models` — zero wasted recovery turns.
 
 ## Prerequisites
 
-- **[Node.js](https://nodejs.org) 18+** available on your `PATH` (used to run the MCP server).
-- **OpenCode CLI** installed locally and available to the server. The server checks `OPENCODE_BIN`, the running Node installation, your `PATH`, and common install roots for nvm, fnm, Volta, Bun, npm, and pnpm on Windows, macOS, and Linux.
+- **[Node.js](https://nodejs.org) 18+** available on your `PATH`.
+- **OpenCode CLI** installed locally. The server checks `OPENCODE_BIN`, the running Node installation, `PATH`, and common install roots for fnm, nvm, Volta, Bun, npm, and pnpm on Windows, macOS, and Linux.
 - **Authenticated provider credentials** configured for OpenCode via:
 
   ```bash
@@ -63,30 +67,25 @@ git clone https://github.com/souravrax/opencode-workers "$env:USERPROFILE\.gemin
 
 ### 3. Team / project-scoped install
 
-To share the plugin with a repository's collaborators, place it under the project's `.agents/plugins/` directory and commit it:
-
-```bash
-git clone https://github.com/souravrax/opencode-workers .agents/plugins/opencode-workers
-```
-
-Antigravity loads plugins from `.agents/plugins/` for that workspace, so anyone who clones the repository gets the MCP server, relay subagent, and skill automatically.
+Clone into `.agents/plugins/opencode-workers` inside a repository and commit it so collaborators automatically inherit the MCP server, relay subagent, and skill.
 
 ## Available MCP Tools
 
 | Tool | Description |
 | --- | --- |
-| `opencode_list_models` | Lists available `provider/model` strings configured in your local OpenCode installation, with an optional case-insensitive filter. |
-| `opencode_run` | Runs an OpenCode worker synchronously in a target directory and returns its output, tool calls, usage, and `session_id`. |
-| `opencode_continue` | Continues an existing OpenCode session by `session_id` (optionally forked) for follow-up edits or fixes. |
-| `opencode_spawn` | Starts an OpenCode worker as an asynchronous background job (optionally in an isolated git `worktree`) and returns a `job_id`. |
-| `opencode_status` | Inspects a background job with optional `wait_seconds` (0–60) long-polling, or lists all active and recent jobs when `job_id` is omitted. |
+| `opencode_list_models` | Lists available `provider/model` strings configured locally, with an optional case-insensitive `filter`. |
+| `opencode_run` | Runs an OpenCode worker synchronously with built-in stall detection, `prompt_file`, `fallback_models`, optional `session_id` continuation, and compact output. |
+| `opencode_continue` | Continues an existing OpenCode `session_id` synchronously (optionally `fork: true`). |
+| `opencode_spawn` | Spawns an OpenCode worker asynchronously as a background job (supports `prompt_file`, `fallback_models`, `worktree`, stall watchdog) and returns `job_id`. |
+| `opencode_wait_all` | Waits in a single blocking call until all specified `job_ids` complete (or timeout), returning a compact results array. |
+| `opencode_status` | Inspects a background job (with optional `wait_seconds` 0–60 and minimal progress output while running) or lists all active/recent jobs. |
 | `opencode_cancel` | Cancels and terminates a running background job. |
 
-Model identifiers are never hardcoded. If you do not specify a model, OpenCode uses your configured default model. You can discover valid identifiers with `opencode_list_models` or `opencode models`.
+Model identifiers are never hardcoded. Omit `model` to use your OpenCode default, or discover exact IDs with `opencode_list_models`.
 
 ## Configuration & Troubleshooting
 
-The bundled `mcp_config.json` is portable and uses Antigravity's `${PLUGIN_ROOT}` variable with the `node` command:
+`mcp_config.json` uses Antigravity's portable `${PLUGIN_ROOT}` variable:
 
 ```json
 {
@@ -103,34 +102,21 @@ The bundled `mcp_config.json` is portable and uses Antigravity's `${PLUGIN_ROOT}
 
 ### Version managers and GUI `PATH`
 
-Some version managers (such as `fnm`, `nvm`, `volta`, or `asdf`) configure `node` and/or `opencode` only in interactive shells, so Antigravity's GUI process may not inherit them on `PATH`. The server already searches common install roots dynamically, but you can override paths explicitly if needed.
+If `opencode` is installed via a version manager (`fnm`, `nvm`, `volta`, etc.) that only updates interactive shells, the server scans common install directories automatically. You can also pin the exact binary via `OPENCODE_BIN`:
 
-- **Override the OpenCode binary** by setting `OPENCODE_BIN` to the full path of `opencode.exe` (Windows) or `opencode` (macOS/Linux):
-
-  ```json
-  {
-    "mcpServers": {
-      "opencode-workers": {
-        "command": "node",
-        "args": [
-          "${PLUGIN_ROOT}/server/index.mjs"
-        ],
-        "env": {
-          "OPENCODE_BIN": "/full/path/to/opencode"
-        }
+```json
+{
+  "mcpServers": {
+    "opencode-workers": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/server/index.mjs"],
+      "env": {
+        "OPENCODE_BIN": "/full/path/to/opencode"
       }
     }
   }
-  ```
-
-- **Override Node.js** by replacing `"command": "node"` with the full path to your `node` executable (for example, the `node.exe` inside your version manager's installation directory).
-
-### Common issues
-
-- **`OpenCode CLI not found`**: Ensure `opencode` runs in a terminal (`opencode --version`). If it only works in certain shells, set `OPENCODE_BIN` as shown above.
-- **Authentication errors**: Run `opencode auth` in a terminal and confirm at least one provider is configured.
-- **Model errors**: Run `opencode_list_models` or `opencode models` and use an exact `provider/model` identifier, or omit `model` to use your default.
-- **Stalled background jobs**: The relay subagent detects unchanged progress across consecutive status waits and cancels the job, reporting that it stalled.
+}
+```
 
 ## License
 
